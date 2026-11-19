@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 from pathlib import Path
 
@@ -197,7 +198,9 @@ def main():
     edge = next((p for p in EDGE_CANDIDATES if p.exists()), None)
     if edge is None:
         sys.exit("Edge が見つかりません。PDF にするには Microsoft Edge が必要です。")
-    with tempfile.TemporaryDirectory() as tmp:
+    before = OUTPUT.stat().st_mtime if OUTPUT.exists() else 0
+    # Edge が終わったあとも設定フォルダを掴んでいることがあるので、消せなくても止めない
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         page = Path(tmp) / "manual.html"
         page.write_text(doc, encoding="utf-8")
         subprocess.run([str(edge), "--headless=new", "--disable-gpu", "--no-first-run",
@@ -205,6 +208,17 @@ def main():
                         "--no-pdf-header-footer", "--allow-file-access-from-files",
                         f"--print-to-pdf={OUTPUT}", page.as_uri()],
                        check=True, timeout=120)
+        # Edge は書き終わる前に戻ることがある。HTML を消す前に、PDF が書き終わるまで待つ
+        last = -1
+        for _ in range(240):
+            if OUTPUT.exists() and OUTPUT.stat().st_mtime > before:
+                size = OUTPUT.stat().st_size
+                if size == last:
+                    break
+                last = size
+            time.sleep(0.5)
+        else:
+            sys.exit("PDF ができませんでした（Edge が書き出しませんでした）。")
     print("作成しました:", OUTPUT)
 
 
