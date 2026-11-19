@@ -49,7 +49,7 @@ else:
     BASE_DIR = Path(__file__).parent
     static_folder = BASE_DIR / "static"
 
-APP_VERSION = "0.10.1"   # 画面と /api/health に出す。版数の出どころはここだけ
+APP_VERSION = "0.11.0"   # 画面と /api/health に出す。版数の出どころはここだけ
 
 app = Flask(__name__, static_folder=str(static_folder), static_url_path="")
 # 様式PDF（上限50MB）を受け取れるようにする。他のAPIはJSONのみで小さい。
