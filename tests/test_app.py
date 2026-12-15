@@ -468,6 +468,60 @@ def test_api_signage_media_rejects_other_extensions(client):
     assert res.status_code == 404
 
 
+# ========== サイネージ HTML ==========
+
+def _make_html_dir(c, tmp_path, name):
+    html_dir = tmp_path / name
+    html_dir.mkdir()
+    (html_dir / "天気.html").write_text(
+        '<!DOCTYPE html><script src="daily_table.js"></script>', encoding="utf-8")
+    (html_dir / "daily_table.js").write_text("const T = 1;", encoding="utf-8")
+    (html_dir / "秘密.json").write_text("{}", encoding="utf-8")
+    _set_signage_folder(c, html_dir)
+    return html_dir
+
+
+def test_api_signage_files_lists_html_but_not_js(client):
+    """HTMLは一覧に出し、HTMLが読む部品（js）は一覧に出さないこと"""
+    c, tmp_path = client
+    _make_html_dir(c, tmp_path, "html1")
+    res = c.get("/api/signage/files")
+    assert res.get_json() == ["天気.html"]
+
+
+def test_api_signage_html_is_sandboxed(client):
+    """HTMLは sandbox（allow-same-origin なし）の CSP 付きで配ること"""
+    c, tmp_path = client
+    _make_html_dir(c, tmp_path, "html2")
+    res = c.get("/api/signage/html/%E5%A4%A9%E6%B0%97.html")
+    assert res.status_code == 200
+    assert res.content_type.startswith("text/html")
+    assert res.headers["Content-Security-Policy"] == "sandbox allow-scripts"
+    assert "allow-same-origin" not in res.headers["Content-Security-Policy"]
+    assert b"daily_table.js" in res.data
+
+
+def test_api_signage_html_serves_js_beside_html(client):
+    """同じフォルダの js を JavaScript として配ること"""
+    c, tmp_path = client
+    _make_html_dir(c, tmp_path, "html3")
+    res = c.get("/api/signage/html/daily_table.js")
+    assert res.status_code == 200
+    assert res.content_type.startswith("text/javascript")
+    assert res.headers["X-Content-Type-Options"] == "nosniff"
+    assert res.data == b"const T = 1;"
+
+
+def test_api_signage_html_rejects_other_files(client):
+    """html・js 以外と、フォルダの外は配らないこと"""
+    c, tmp_path = client
+    _make_html_dir(c, tmp_path, "html4")
+    (tmp_path / "外.html").write_text("x", encoding="utf-8")
+    assert c.get("/api/signage/html/%E7%A7%98%E5%AF%86.json").status_code == 404
+    assert c.get("/api/signage/html/..%2F%E5%A4%96.html").status_code == 404
+    assert c.get("/api/signage/html/nothing.html").status_code == 404
+
+
 def test_api_signage_media_not_found(client):
     """存在しないファイルで404が返ること"""
     c, tmp_path = client

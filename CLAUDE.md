@@ -20,7 +20,7 @@
 ```cmd
 起動.bat                                        :: 通常はこれをダブルクリック（Edgeを自動で開く）
 .venv\Scripts\python.exe app.py                 :: コマンドから起動する場合
-.venv\Scripts\python.exe -m pytest tests/ -q    :: テスト（現在381件）
+.venv\Scripts\python.exe -m pytest tests/ -q    :: テスト（現在385件）
 ```
 
 - **`.bat` を作った・直したら、必ず実行して確認する。** 過去に半角カッコによる構文エラーで「黒い窓が一瞬出て終わる」状態のまま完了報告した。
@@ -142,6 +142,14 @@ zip を作ったら、別の場所に展開して実際に起動し、動くこ�
 - いまは `_send_video_chunked` が Range 要求1回につき最大 `_VIDEO_RESPONSE_MAX`（8MB）だけ返し、`_iter_video_chunks` が2MBごとに「開く→読む→閉じる」をする。続きはブラウザが自分で取りに来る。
 - **`_VIDEO_RESPONSE_MAX` は 16MB 未満に保つ。**waitress は送り待ちが16MB（`outbuf_high_watermark`）を超えると作業スレッドを止めるので、上限を外すと受信を止めたブラウザ1台につきスレッドが再生終了まで1本ふさがり、8本埋まると点検画面ごと止まる。
 - 配信中に差し替え・削除されたら（mtime・サイズが変わったら）新旧を混ぜずに打ち切る。waitress のログに "too few bytes" の警告が出るのはこのとき。画像は従来どおり `send_from_directory`。
+
+## サイネージのHTML表示
+
+- **HTMLは `sandbox="allow-scripts"` の iframe（`#media-html`）で映す。`allow-same-origin` を足さない。**足すと、置いたHTMLのプログラムが点検アプリの設定やAPIを読み書きできてしまう。
+- `/api/signage/html/<f>` は HTML に `Content-Security-Policy: sandbox allow-scripts` を付ける。URLを直接開かれたときも隔離するため。配るのはフォルダ直下の `.html` `.htm` `.js` だけで、`.js` は一覧（`/api/signage/files`）に出さない。
+- 中の origin は `null` になる。外部の取得は相手が `Access-Control-Allow-Origin: *` を返すときだけ動く（気象庁・Wikipedia の `origin=*` は動いた）。localStorage は使えない。
+- 表示秒数は `signage.html_display_seconds`（既定25秒、`currentDisplayMs()`）。HTMLが1つだけのときは切り替えのたびに読み直さない。映していないときは `about:blank` にして中のプログラムを止める。
+- iframe の中の様子は、Playwright（システムの `py` に入っている）の `page.frames` から `frame.evaluate` で調べられる。
 
 ## 設計資料
 

@@ -17,6 +17,8 @@
         <!-- 動画・画像（PDF以外のときに使う） -->
         <video id="media-video" playsinline preload="auto"></video>
         <img id="media-image" alt="" />
+        <!-- HTML。allow-same-origin を付けないので、中のプログラムは点検アプリの設定やAPIに触れない -->
+        <iframe id="media-html" sandbox="allow-scripts" referrerpolicy="no-referrer" title="HTML表示"></iframe>
 
         <!-- 音声を出すボタン（ブラウザに音付き再生を拒否されたときだけ表示） -->
         <button id="btn-sound" type="button">🔊 音を出す</button>
@@ -47,6 +49,11 @@
             <div class="cfg-row">
                 <label>表示秒数</label>
                 <input type="number" id="cfg-display-sec" min="3" max="300" value="10" />
+                <span>秒</span>
+            </div>
+            <div class="cfg-row">
+                <label>HTML表示秒数</label>
+                <input type="number" id="cfg-html-display-sec" min="3" max="600" value="25" />
                 <span>秒</span>
             </div>
             <div class="cfg-row">

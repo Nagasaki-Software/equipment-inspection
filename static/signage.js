@@ -90,6 +90,7 @@ async function loadConfig() {
         const sg = cfg.signage || {};
         const secs = parseInt(sg.display_seconds) || 10;
         Signage.config.displayMs = Math.max(3, secs) * 1000;
+        Signage.config.htmlDisplayMs = Math.max(3, parseInt(sg.html_display_seconds) || 25) * 1000;
         Signage.config.sleepStart = sg.sleep_start || "18:00";
         Signage.config.sleepEnd = sg.sleep_end || "08:00";
         Signage.config.folderPath = sg.folder_path || "";
@@ -234,7 +235,13 @@ function mediaKind(filename) {
     if (name.endsWith(".mp4") || name.endsWith(".webm")) return "video";
     if (name.endsWith(".gif") || name.endsWith(".png") ||
         name.endsWith(".jpg") || name.endsWith(".jpeg")) return "image";
+    if (name.endsWith(".html") || name.endsWith(".htm")) return "html";
     return "pdf";
+}
+
+/** 表示中のファイルを映す秒数（HTMLは読む量が多いので別の秒数） */
+function currentDisplayMs() {
+    return Signage.mediaKind === "html" ? Signage.config.htmlDisplayMs : Signage.config.displayMs;
 }
 
 /** 種類に応じて表示部品を出し分ける（使わないものは必ず隠す） */
@@ -245,6 +252,41 @@ function showMediaElement(kind) {
     if (canvas) canvas.style.display = (kind === "pdf") ? "block" : "none";
     if (video) video.style.display = (kind === "video") ? "block" : "none";
     if (image) image.style.display = (kind === "image") ? "block" : "none";
+    const frame = document.getElementById("media-html");
+    if (frame) {
+        frame.style.display = (kind === "html") ? "block" : "none";
+        // 映していないHTMLは中のプログラム（時計・自動更新）ごと止める
+        if (kind !== "html" && frame.getAttribute("src") !== "about:blank") {
+            frame.setAttribute("src", "about:blank");
+        }
+    }
+}
+
+/** HTMLを sandbox 付きの iframe で映す。切り替えは表示秒数タイマーに任せる。
+ *  中で外部の読み込みに失敗してもこちらには分からないので、iframe の load だけを待つ。 */
+async function loadHtml(filename) {
+    const frame = document.getElementById("media-html");
+    if (!frame) throw new Error("HTMLの表示部品がありません");
+    const url = `/api/signage/html/${encodeURIComponent(filename)}`;
+    // 先に枠を出してから読み込む。隠したまま読むと、枠の大きさに合わせて
+    // 拡大縮小するページが大きさ0で組み立ててしまう。
+    showMediaElement("html");
+    // HTMLが1つだけのときは、切り替えのたびに読み直さない（天気などを何度も取りに行かないため）
+    const sameAsShown = frame.getAttribute("src") === url && Signage.files.length === 1;
+    if (!sameAsShown) {
+        await new Promise((resolve) => {
+            // 外部の読み込みが遅くて load が来なくても止まらないよう、15秒で先へ進める
+            const timer = setTimeout(resolve, 15000);
+            frame.onload = () => { clearTimeout(timer); resolve(); };
+            frame.setAttribute("src", url);
+        });
+        frame.onload = null;
+    }
+    Signage.totalPages = 1;
+    Signage.currentPage = 1;
+    Signage.slideStartTime = Date.now();
+    updateSlideCounter();
+    scheduleNextSlide();
 }
 
 /** 動画の監視・後始末をまとめて止める */
@@ -390,6 +432,11 @@ async function loadPdf(filename) {
         }
         if (Signage.mediaKind === "video") {
             await loadVideo(filename);
+            if (canvas) { canvas.style.transition = "none"; canvas.style.opacity = "1"; }
+            return;
+        }
+        if (Signage.mediaKind === "html") {
+            await loadHtml(filename);
             if (canvas) { canvas.style.transition = "none"; canvas.style.opacity = "1"; }
             return;
         }
@@ -555,7 +602,7 @@ function scheduleNextSlide() {
             // スリープ中・非表示中は次のチェックを遅らせる
             scheduleNextSlide();
         }
-    }, Signage.config.displayMs);
+    }, currentDisplayMs());
 }
 
 function cancelAutoAdvance() {
@@ -583,7 +630,7 @@ function startProgressLoop() {
             updateProgressBar(ratio);
             return;
         }
-        const ratio = Math.min(1.0, (Date.now() - Signage.slideStartTime) / Signage.config.displayMs);
+        const ratio = Math.min(1.0, (Date.now() - Signage.slideStartTime) / currentDisplayMs());
         updateProgressBar(ratio);
     }, 200);
 }
@@ -720,6 +767,8 @@ function showNoPdfMsg(msg) {
         }
     }
     if (canvas) canvas.style.display = "none";
+    const frame = document.getElementById("media-html");
+    if (frame) { frame.style.display = "none"; frame.setAttribute("src", "about:blank"); }
 }
 
 function hidNoPdfMsg() {
@@ -820,6 +869,8 @@ function setupEventListeners() {
                 const folderEl = document.getElementById("cfg-folder-path");
                 const statusEl = document.getElementById("cfg-save-status");
                 if (secEl) secEl.value = Math.round(Signage.config.displayMs / 1000);
+                const htmlSecEl = document.getElementById("cfg-html-display-sec");
+                if (htmlSecEl) htmlSecEl.value = Math.round(Signage.config.htmlDisplayMs / 1000);
                 if (startEl) startEl.value = Signage.config.sleepStart;
                 if (endEl) endEl.value = Signage.config.sleepEnd;
                 if (folderEl) folderEl.value = Signage.config.folderPath || "";
@@ -869,6 +920,7 @@ function setupEventListeners() {
         cfgApplyBtn.addEventListener("click", async (e) => {
             e.stopPropagation();
             const secs = Math.max(3, parseInt(document.getElementById("cfg-display-sec")?.value) || 10);
+            const htmlSecs = Math.max(3, parseInt(document.getElementById("cfg-html-display-sec")?.value) || 25);
             const sleepStart = document.getElementById("cfg-sleep-start")?.value || "18:00";
             const sleepEnd = document.getElementById("cfg-sleep-end")?.value || "08:00";
             const folderPath = document.getElementById("cfg-folder-path")?.value.trim() || "";
@@ -896,6 +948,7 @@ function setupEventListeners() {
 
             // メモリ上の設定を更新
             Signage.config.displayMs = secs * 1000;
+            Signage.config.htmlDisplayMs = htmlSecs * 1000;
             Signage.config.sleepStart = sleepStart;
             Signage.config.sleepEnd = sleepEnd;
             Signage.config.folderPath = folderPath;
@@ -913,6 +966,7 @@ function setupEventListeners() {
                     const fullCfg = await cfgRes.json();
                     if (!fullCfg.signage) fullCfg.signage = {};
                     fullCfg.signage.display_seconds = secs;
+                    fullCfg.signage.html_display_seconds = htmlSecs;
                     fullCfg.signage.sleep_start = sleepStart;
                     fullCfg.signage.sleep_end = sleepEnd;
                     fullCfg.signage.folder_path = folderPath;

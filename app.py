@@ -49,7 +49,7 @@ else:
     BASE_DIR = Path(__file__).parent
     static_folder = BASE_DIR / "static"
 
-APP_VERSION = "0.11.0"   # 画面と /api/health に出す。版数の出どころはここだけ
+APP_VERSION = "0.12.0"   # 画面と /api/health に出す。版数の出どころはここだけ
 
 app = Flask(__name__, static_folder=str(static_folder), static_url_path="")
 # 様式PDF（上限50MB）を受け取れるようにする。他のAPIはJSONのみで小さい。
@@ -162,7 +162,7 @@ def _default_config() -> dict:
         "forms_directory": "",
         "server": {"host": "127.0.0.1", "port": 5000},
         "signage": {
-            "folder_path": "", "display_seconds": 5,
+            "folder_path": "", "display_seconds": 5, "html_display_seconds": 25,
             "sleep_start": "18:00", "sleep_end": "08:00",
             "idle_return_seconds": 30, "news_speed": 100,
             "web_max_stay_seconds": 300
@@ -1748,7 +1748,10 @@ def _read_text_file(path: Path) -> str:
 
 # サイネージで表示できる拡張子。txt はニューステロップ用なので含めない。
 _SIGNAGE_MEDIA_EXTS = {".mp4", ".webm", ".gif", ".png", ".jpg", ".jpeg"}
-_SIGNAGE_ALL_EXTS = {".pdf"} | _SIGNAGE_MEDIA_EXTS
+# HTML は sandbox 付きの iframe で映す。js は HTML が <script src> で読む部品として配るだけで、一覧には出さない。
+_SIGNAGE_PAGE_EXTS = {".html", ".htm"}
+_SIGNAGE_HTML_ASSET_EXTS = _SIGNAGE_PAGE_EXTS | {".js"}
+_SIGNAGE_ALL_EXTS = {".pdf"} | _SIGNAGE_MEDIA_EXTS | _SIGNAGE_PAGE_EXTS
 
 
 @app.route("/api/signage/files")
@@ -1883,6 +1886,32 @@ def api_signage_media(filename):
     except Exception as e:
         logger.error("メディア配信エラー %s: %s", safe_name, e)
         return jsonify({"error": "ファイル読み込みエラー"}), 500
+
+
+@app.route("/api/signage/html/<filename>")
+def api_signage_html(filename):
+    """サイネージフォルダの HTML と、その HTML が読む js を配信する。
+
+    置かれた HTML のプログラムが点検アプリの設定や API に触れないよう、
+    HTML には CSP の sandbox（allow-same-origin なし）を付ける。画面の iframe にも
+    sandbox を付けているが、この URL を直接開かれたときにも隔離されるようにするため。
+    """
+    folder_path = _get_signage_folder()
+    safe_name = Path(filename).name
+    ext = Path(safe_name).suffix.lower()
+    if ext not in _SIGNAGE_HTML_ASSET_EXTS:
+        return jsonify({"error": "Not found"}), 404
+    file_path = folder_path / safe_name
+    if not file_path.is_file():
+        return jsonify({"error": "Not found"}), 404
+    mimetype = "text/javascript" if ext == ".js" else "text/html"
+    response = make_response(send_from_directory(str(folder_path), safe_name,
+                                                 mimetype=mimetype))
+    response.headers["Cache-Control"] = "no-cache"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    if ext in _SIGNAGE_PAGE_EXTS:
+        response.headers["Content-Security-Policy"] = "sandbox allow-scripts"
+    return response
 
 
 # ========== API: 備考CSV ==========
