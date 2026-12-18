@@ -22,7 +22,8 @@ const Signage = {
     currentFileIdx: 0,
     currentPage: 1,
     totalPages: 0,
-    mediaKind: "pdf",          // 表示中のファイルの種類: "pdf" | "video" | "image"
+    mediaKind: "pdf",          // 表示中のファイルの種類: "pdf" | "video" | "image" | "html"
+    htmlWaiting: false,        // 表示中のHTMLから「終わるまで待って」の合図が来ているか
     soundUnlocked: false,      // 利用者が「音を出す」を押したか
     videoWatchdogId: null,     // 動画が固まったときに次へ進めるための監視
     videoLastProgress: 0,      // 動画が最後に進んだ時刻
@@ -90,7 +91,6 @@ async function loadConfig() {
         const sg = cfg.signage || {};
         const secs = parseInt(sg.display_seconds) || 10;
         Signage.config.displayMs = Math.max(3, secs) * 1000;
-        Signage.config.htmlDisplayMs = Math.max(3, parseInt(sg.html_display_seconds) || 25) * 1000;
         Signage.config.sleepStart = sg.sleep_start || "18:00";
         Signage.config.sleepEnd = sg.sleep_end || "08:00";
         Signage.config.folderPath = sg.folder_path || "";
@@ -239,10 +239,35 @@ function mediaKind(filename) {
     return "pdf";
 }
 
-/** 表示中のファイルを映す秒数（HTMLは読む量が多いので別の秒数） */
+// 動きのあるHTMLが「終わった」を送ってこないときに、先へ進めるまでの上限
+const HTML_MAX_WAIT_MS = 10 * 60 * 1000;
+
+/** 表示中のファイルを映す秒数。合図を送ってくるHTMLは「終わった」まで待つ（上限つき） */
 function currentDisplayMs() {
-    return Signage.mediaKind === "html" ? Signage.config.htmlDisplayMs : Signage.config.displayMs;
+    if (Signage.mediaKind === "html" && Signage.htmlWaiting) return HTML_MAX_WAIT_MS;
+    return Signage.config.displayMs;
 }
+
+/** HTMLからの合図。{signage:"wait"} で終わるまで待ち、{signage:"done"} で次へ進む。
+ *  合図を送らないHTMLは、PDFと同じ秒数で切り替わる。 */
+window.addEventListener("message", (e) => {
+    const frame = document.getElementById("media-html");
+    if (!frame || e.source !== frame.contentWindow || Signage.mediaKind !== "html") return;
+    const kind = e.data && e.data.signage;
+    if (kind === "wait" && !Signage.htmlWaiting) {
+        Signage.htmlWaiting = true;
+        // 読み込み後に届いたときは、すでに入れた予約を待ち時間で入れ直す
+        if (Signage.autoAdvanceTimer) scheduleNextSlide();
+    } else if (kind === "done" && Signage.htmlWaiting) {
+        Signage.htmlWaiting = false;
+        if (!Signage.sleeping && !document.hidden && !Signage.rendering) {
+            cancelAutoAdvance();
+            nextSlide();
+        } else {
+            scheduleNextSlide();
+        }
+    }
+});
 
 /** 種類に応じて表示部品を出し分ける（使わないものは必ず隠す） */
 function showMediaElement(kind) {
@@ -274,6 +299,7 @@ async function loadHtml(filename) {
     // HTMLが1つだけのときは、切り替えのたびに読み直さない（天気などを何度も取りに行かないため）
     const sameAsShown = frame.getAttribute("src") === url && Signage.files.length === 1;
     if (!sameAsShown) {
+        Signage.htmlWaiting = false;
         await new Promise((resolve) => {
             // 外部の読み込みが遅くて load が来なくても止まらないよう、15秒で先へ進める
             const timer = setTimeout(resolve, 15000);
@@ -869,8 +895,6 @@ function setupEventListeners() {
                 const folderEl = document.getElementById("cfg-folder-path");
                 const statusEl = document.getElementById("cfg-save-status");
                 if (secEl) secEl.value = Math.round(Signage.config.displayMs / 1000);
-                const htmlSecEl = document.getElementById("cfg-html-display-sec");
-                if (htmlSecEl) htmlSecEl.value = Math.round(Signage.config.htmlDisplayMs / 1000);
                 if (startEl) startEl.value = Signage.config.sleepStart;
                 if (endEl) endEl.value = Signage.config.sleepEnd;
                 if (folderEl) folderEl.value = Signage.config.folderPath || "";
@@ -920,7 +944,6 @@ function setupEventListeners() {
         cfgApplyBtn.addEventListener("click", async (e) => {
             e.stopPropagation();
             const secs = Math.max(3, parseInt(document.getElementById("cfg-display-sec")?.value) || 10);
-            const htmlSecs = Math.max(3, parseInt(document.getElementById("cfg-html-display-sec")?.value) || 25);
             const sleepStart = document.getElementById("cfg-sleep-start")?.value || "18:00";
             const sleepEnd = document.getElementById("cfg-sleep-end")?.value || "08:00";
             const folderPath = document.getElementById("cfg-folder-path")?.value.trim() || "";
@@ -948,7 +971,6 @@ function setupEventListeners() {
 
             // メモリ上の設定を更新
             Signage.config.displayMs = secs * 1000;
-            Signage.config.htmlDisplayMs = htmlSecs * 1000;
             Signage.config.sleepStart = sleepStart;
             Signage.config.sleepEnd = sleepEnd;
             Signage.config.folderPath = folderPath;
@@ -966,7 +988,6 @@ function setupEventListeners() {
                     const fullCfg = await cfgRes.json();
                     if (!fullCfg.signage) fullCfg.signage = {};
                     fullCfg.signage.display_seconds = secs;
-                    fullCfg.signage.html_display_seconds = htmlSecs;
                     fullCfg.signage.sleep_start = sleepStart;
                     fullCfg.signage.sleep_end = sleepEnd;
                     fullCfg.signage.folder_path = folderPath;

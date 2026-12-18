@@ -49,7 +49,7 @@ else:
     BASE_DIR = Path(__file__).parent
     static_folder = BASE_DIR / "static"
 
-APP_VERSION = "0.12.0"   # 画面と /api/health に出す。版数の出どころはここだけ
+APP_VERSION = "0.13.0"   # 画面と /api/health に出す。版数の出どころはここだけ
 
 app = Flask(__name__, static_folder=str(static_folder), static_url_path="")
 # 様式PDF（上限50MB）を受け取れるようにする。他のAPIはJSONのみで小さい。
@@ -162,7 +162,7 @@ def _default_config() -> dict:
         "forms_directory": "",
         "server": {"host": "127.0.0.1", "port": 5000},
         "signage": {
-            "folder_path": "", "display_seconds": 5, "html_display_seconds": 25,
+            "folder_path": "", "display_seconds": 5,
             "sleep_start": "18:00", "sleep_end": "08:00",
             "idle_return_seconds": 30, "news_speed": 100,
             "web_max_stay_seconds": 300

@@ -278,7 +278,6 @@ date,name
 | `server.port` | サーバーのポート番号 | `5000` |
 | `signage.folder_path` | サイネージ用PDFフォルダ | `signage_pdfs/`（空欄時） |
 | `signage.display_seconds` | スライド表示秒数 | `5` |
-| `signage.html_display_seconds` | Webページ（`.html`）の表示秒数 | `25` |
 | `signage.sleep_start` | スリープ開始時刻 | `18:00` |
 | `signage.sleep_end` | スリープ終了時刻 | `08:00` |
 | `signage.idle_return_seconds` | 操作なし時にサイネージへ戻る秒数 | `30` |

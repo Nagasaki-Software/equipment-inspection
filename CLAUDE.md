@@ -148,7 +148,7 @@ zip を作ったら、別の場所に展開して実際に起動し、動くこ�
 - **HTMLは `sandbox="allow-scripts"` の iframe（`#media-html`）で映す。`allow-same-origin` を足さない。**足すと、置いたHTMLのプログラムが点検アプリの設定やAPIを読み書きできてしまう。
 - `/api/signage/html/<f>` は HTML に `Content-Security-Policy: sandbox allow-scripts` を付ける。URLを直接開かれたときも隔離するため。配るのはフォルダ直下の `.html` `.htm` `.js` だけで、`.js` は一覧（`/api/signage/files`）に出さない。
 - 中の origin は `null` になる。外部の取得は相手が `Access-Control-Allow-Origin: *` を返すときだけ動く（気象庁・Wikipedia の `origin=*` は動いた）。localStorage は使えない。
-- 表示秒数は `signage.html_display_seconds`（既定25秒、`currentDisplayMs()`）。HTMLが1つだけのときは切り替えのたびに読み直さない。映していないときは `about:blank` にして中のプログラムを止める。
+- **表示秒数はPDFと同じ（`display_seconds`）。** ページが `parent.postMessage({signage:"wait"}, "*")` を送ると、`{signage:"done"}` が来るまで次へ進まない（上限10分、`HTML_MAX_WAIT_MS`）。長崎天気の `signage_live.html`（5ページを自分で回す）がこれを送る。合図が無いと1ページ目で切られ、隔離表示では続きを覚えられないので毎回1ページ目に戻る。HTMLが1つだけのときは切り替えのたびに読み直さない。映していないときは `about:blank` にして中のプログラムを止める。
 - iframe の中の様子は、Playwright（システムの `py` に入っている）の `page.frames` から `frame.evaluate` で調べられる。
 
 ## 設計資料
