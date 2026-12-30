@@ -10,7 +10,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 def client(tmp_path, monkeypatch):
     import app as flask_app
     config = {
-        "save_directory": "",
+        # 空欄だと本番の results に保存されるため、一時フォルダを指定する
+        "save_directory": str(tmp_path / "results"),
         "building_info": {"building_name": "テスト", "managers": []},
         "signage": {"idle_return_seconds": 30},
         "document_categories": {

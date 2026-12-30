@@ -94,6 +94,7 @@ async function loadConfig() {
         Signage.config.sleepStart = sg.sleep_start || "18:00";
         Signage.config.sleepEnd = sg.sleep_end || "08:00";
         Signage.config.folderPath = sg.folder_path || "";
+        Signage.config.restricted = !!cfg.restricted;
         Signage.config.idleReturnSeconds = sg.idle_return_seconds || 60;
         Signage.config.newsSpeed = Math.max(20, parseInt(sg.news_speed) || 100);
         Signage.config.webMaxStaySeconds = Math.max(60, parseInt(sg.web_max_stay_seconds) || 300);
@@ -883,6 +884,50 @@ function setupEventListeners() {
     const adminKeyRow = document.getElementById("cfg-admin-key-row");
     if (isRemote && adminKeyRow) adminKeyRow.style.display = "flex";
 
+    const adminHeaders = () => {
+        const key = document.getElementById("cfg-admin-key")?.value.trim();
+        return key ? { "X-Admin-Key": encodeURIComponent(key) } : {};
+    };
+    const showCfgMessage = (text) => {
+        const el = document.getElementById("cfg-save-status");
+        if (!el) return;
+        el.textContent = text ? "⚠ " + text : "";
+        el.style.color = "#ff6b6b";
+        el.style.display = text ? "block" : "none";
+    };
+    // フォルダの場所の欄を埋める。別の端末では、管理者キーを入れるまで場所が返らない
+    const fillFolderInputs = () => {
+        const cats = (Signage.config.documentCategories || {}).categories || [];
+        const rows = [["cfg-folder-path", Signage.config.folderPath]];
+        for (let i = 0; i < 5; i++) rows.push(["cfg-doc-folder-" + i, (cats[i] || {}).folder]);
+        rows.forEach(([id, value]) => {
+            const el = document.getElementById(id);
+            if (!el) return;
+            if (el.dataset.hint === undefined) el.dataset.hint = el.placeholder;
+            el.disabled = !!Signage.config.restricted;
+            el.value = value || "";
+            el.placeholder = el.disabled ? "管理者キーを入れると表示" : el.dataset.hint;
+        });
+    };
+    // ほかの欄の書きかけは消さず、フォルダの場所だけを読み直す
+    const reloadFolders = async () => {
+        try {
+            const res = await fetch("/api/config", { headers: adminHeaders() });
+            if (!res.ok) throw new Error();
+            const cfg = await res.json();
+            Signage.config.restricted = !!cfg.restricted;
+            Signage.config.folderPath = (cfg.signage || {}).folder_path || "";
+            Signage.config.documentCategories =
+                cfg.document_categories || { button_count: 3, categories: [] };
+            fillFolderInputs();
+            showCfgMessage(cfg.restricted && "X-Admin-Key" in adminHeaders()
+                ? "管理者キーが正しくありません" : "");
+        } catch (_) {
+            showCfgMessage("通信エラー");
+        }
+    };
+    document.getElementById("cfg-admin-key")?.addEventListener("change", reloadFolders);
+
     if (cfgBtn && cfgPanel) {
         cfgBtn.addEventListener("click", (e) => {
             e.stopPropagation();
@@ -892,12 +937,10 @@ function setupEventListeners() {
                 const secEl = document.getElementById("cfg-display-sec");
                 const startEl = document.getElementById("cfg-sleep-start");
                 const endEl = document.getElementById("cfg-sleep-end");
-                const folderEl = document.getElementById("cfg-folder-path");
                 const statusEl = document.getElementById("cfg-save-status");
                 if (secEl) secEl.value = Math.round(Signage.config.displayMs / 1000);
                 if (startEl) startEl.value = Signage.config.sleepStart;
                 if (endEl) endEl.value = Signage.config.sleepEnd;
-                if (folderEl) folderEl.value = Signage.config.folderPath || "";
 
                 // Web設定反映
                 const webPages = Signage.config.webPages || [];
@@ -923,10 +966,9 @@ function setupEventListeners() {
                 for (let i = 0; i < 5; i++) {
                     const cat = (dc.categories || [])[i] || { label: "", folder: "" };
                     const labelEl = document.getElementById("cfg-doc-label-" + i);
-                    const docFolderEl = document.getElementById("cfg-doc-folder-" + i);
                     if (labelEl) labelEl.value = cat.label || "";
-                    if (docFolderEl) docFolderEl.value = cat.folder || "";
                 }
+                fillFolderInputs();
 
                 if (statusEl) statusEl.style.display = "none";
             }
@@ -943,6 +985,14 @@ function setupEventListeners() {
     if (cfgApplyBtn) {
         cfgApplyBtn.addEventListener("click", async (e) => {
             e.stopPropagation();
+            // フォルダの場所を受け取れていないまま保存すると、空欄で上書きしてしまう
+            if (Signage.config.restricted) {
+                await reloadFolders();
+                if (Signage.config.restricted) {
+                    showCfgMessage("保存するには、正しい管理者キーを入れてください");
+                    return;
+                }
+            }
             const secs = Math.max(3, parseInt(document.getElementById("cfg-display-sec")?.value) || 10);
             const sleepStart = document.getElementById("cfg-sleep-start")?.value || "18:00";
             const sleepEnd = document.getElementById("cfg-sleep-end")?.value || "08:00";
@@ -983,9 +1033,13 @@ function setupEventListeners() {
             // サーバーにも保存
             const statusEl = document.getElementById("cfg-save-status");
             try {
-                const cfgRes = await fetch("/api/config");
+                const cfgRes = await fetch("/api/config", { headers: adminHeaders() });
                 if (cfgRes.ok) {
                     const fullCfg = await cfgRes.json();
+                    if (fullCfg.restricted) {
+                        showCfgMessage("管理者キーが正しくありません");
+                        return;
+                    }
                     if (!fullCfg.signage) fullCfg.signage = {};
                     fullCfg.signage.display_seconds = secs;
                     fullCfg.signage.sleep_start = sleepStart;
@@ -997,9 +1051,7 @@ function setupEventListeners() {
                     fullCfg.web_pages = webPages;
                     fullCfg.document_categories = documentCategories;
 
-                    const postHeaders = { "Content-Type": "application/json" };
-                    const adminKey = document.getElementById("cfg-admin-key")?.value.trim();
-                    if (adminKey) postHeaders["X-Admin-Key"] = adminKey;
+                    const postHeaders = { "Content-Type": "application/json", ...adminHeaders() };
 
                     const saveRes = await fetch("/api/config", {
                         method: "POST",

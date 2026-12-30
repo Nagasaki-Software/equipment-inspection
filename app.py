@@ -22,6 +22,7 @@ import functools
 from datetime import datetime, date, timedelta
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from flask import Flask, Response, jsonify, request, send_file, send_from_directory, make_response
 from filelock import FileLock, Timeout
@@ -49,7 +50,7 @@ else:
     BASE_DIR = Path(__file__).parent
     static_folder = BASE_DIR / "static"
 
-APP_VERSION = "0.13.0"   # 画面と /api/health に出す。版数の出どころはここだけ
+APP_VERSION = "0.13.1"   # 画面と /api/health に出す。版数の出どころはここだけ
 
 app = Flask(__name__, static_folder=str(static_folder), static_url_path="")
 # 様式PDF（上限50MB）を受け取れるようにする。他のAPIはJSONのみで小さい。
@@ -111,17 +112,60 @@ def _is_localhost(addr: str) -> bool:
     return normalized in ("127.0.0.1", "::1", "")
 
 
+_LOCAL_HOSTNAMES = {"localhost", "127.0.0.1", "::1"}
+
+
+def _host_is_local(host: str) -> bool:
+    """ブラウザが開いたアドレス（Hostヘッダー）が、このPC自身を指しているか"""
+    try:
+        return urlsplit(f"//{host}").hostname in _LOCAL_HOSTNAMES
+    except ValueError:
+        return False
+
+
+@app.before_request
+def _reject_cross_site_write():
+    """別のサイトのページから送られてきた書き込みを断る。
+
+    サーバーPCからの操作は管理者キーなしで通るため、これが無いと、サーバーPCで
+    よそのページを開いただけで、そのページから様式の追加などができてしまう。
+    ブラウザは書き込みに Origin を必ず付ける。付いていないのはブラウザ以外なので通す。
+    """
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return None
+    origin = request.headers.get("Origin")
+    if origin is None:
+        return None
+    try:
+        same = urlsplit(origin).netloc.lower() == request.host.lower()
+    except ValueError:
+        same = False
+    if same:
+        return None
+    logger.warning("別サイトからの書き込みを拒否: remote_addr=%s, path=%s",
+                   request.remote_addr, request.path)
+    return jsonify({"error": "別のサイトからの操作は受け付けません"}), 403
+
+
+def _is_admin_request() -> bool:
+    """サーバーPC自身からの操作か、正しい管理者キーが付いた操作かを返す"""
+    # 接続元だけでなく開いたアドレスも見る。よそのドメイン名をこのPCに向ける
+    # 手口（DNSリバインディング）では、接続元がこのPC自身に見えるため。
+    if _is_localhost(request.remote_addr or "") and _host_is_local(request.host):
+        return True
+    expected = _get_admin_key()
+    key = request.headers.get("X-Admin-Key", "")
+    return bool(expected) and secrets.compare_digest(key.encode("utf-8"),
+                                                     expected.encode("utf-8"))
+
+
 def require_admin(f):
     """管理者認証デコレータ。ローカルホストからのアクセスは許可する"""
     @functools.wraps(f)
     def wrapper(*args, **kwargs):
-        remote = request.remote_addr or ""
-        logger.debug("管理者認証チェック: remote_addr=%s, path=%s", remote, request.path)
-        if _is_localhost(remote):
-            return f(*args, **kwargs)
-        key = request.headers.get("X-Admin-Key", "")
-        if key != _get_admin_key():
-            logger.warning("認証失敗: remote_addr=%s, path=%s", remote, request.path)
+        if not _is_admin_request():
+            logger.warning("認証失敗: remote_addr=%s, path=%s",
+                           request.remote_addr, request.path)
             return jsonify({"error": "管理者認証が必要です"}), 401
         return f(*args, **kwargs)
     return wrapper
@@ -291,10 +335,17 @@ def get_forms_directory() -> Path:
     return Path(forms_dir) if forms_dir else BASE_DIR / "forms"
 
 
-def get_result_file_path(inspection_type: str, year: int, month: int) -> Path:
+def _is_valid_year_month(year: int, month: int) -> bool:
+    return 2000 <= year <= 2100 and 1 <= month <= 12
+
+
+def get_result_file_path(inspection_type: str, year: int, month: int,
+                         create: bool = False) -> Path:
+    """点検結果ファイルの場所を返す。月のフォルダは保存するとき（create=True）だけ作る"""
     save_dir = get_save_directory()
     month_dir = save_dir / f"{year:04d}-{month:02d}"
-    month_dir.mkdir(parents=True, exist_ok=True)
+    if create:
+        month_dir.mkdir(parents=True, exist_ok=True)
     label = "daily" if inspection_type == "使用前" else "monthly"
     return month_dir / f"inspection_{label}_{year:04d}{month:02d}.json"
 
@@ -441,6 +492,42 @@ def _number_item_keys(category_major: str, category_minor: str) -> set:
         return set()
 
 
+_RESULT_TEXT_KEYS = ("equipment_name", "inspection_item", "result", "remark")
+
+
+def _validate_result_shape(data) -> list:
+    """記録の形だけを確かめる。
+
+    形の壊れた記録が1件でも保存されると、その月のPDFが出せなくなるため、
+    中身の検証より先に、ここで断る。
+    """
+    if not isinstance(data, dict):
+        return ["点検結果はオブジェクトで指定してください"]
+    errors = []
+    for key in ("inspection_type", "inspection_date", "category_major",
+                "category_minor", "inspector_name", "department", "general_remark"):
+        value = data.get(key)
+        if value is not None and not isinstance(value, str):
+            errors.append(f"{key} は文字列で指定してください")
+    results = data.get("results", [])
+    if not isinstance(results, list):
+        errors.append("results は配列で指定してください")
+        return errors
+    for i, r in enumerate(results):
+        if not isinstance(r, dict):
+            errors.append(f"results[{i}] はオブジェクトで指定してください")
+            break
+        for key in _RESULT_TEXT_KEYS:
+            value = r.get(key)
+            if value is not None and not isinstance(value, (str, int, float)):
+                errors.append(f"results[{i}].{key} は文字列か数値で指定してください")
+            elif isinstance(value, str) and len(value) > _MAX_STR:
+                errors.append(f"results[{i}].{key} が長すぎます（最大{_MAX_STR}文字）")
+        if errors:
+            break
+    return errors
+
+
 def _validate_results(data: dict, number_keys: set = None) -> list:
     errors = []
     itype = data.get("inspection_type", "")
@@ -556,9 +643,44 @@ def webview():
 
 # ========== API: 設定（管理者認証付き） ==========
 
+def _public_config(config: dict) -> dict:
+    """管理者キーなしの端末に返す設定。画面の表示に使うものだけを選ぶ。
+
+    フォルダの場所と server は返さない。隠すものを並べるのではなく、出すものを並べる
+    （設定項目を増やしたとき、書き忘れても漏れないように）。
+    restricted は、画面が「フォルダの場所は未取得」と見分けるための印。
+    """
+    public = {k: config[k] for k in
+              ("cycle_start_day", "building_info", "web_pages", "form_order") if k in config}
+    signage = config.get("signage")
+    if isinstance(signage, dict):
+        public["signage"] = {k: v for k, v in signage.items() if k in _PUBLIC_SIGNAGE_KEYS}
+    public["document_categories"] = _public_document_categories(config)
+    public["restricted"] = True
+    return public
+
+
+_PUBLIC_SIGNAGE_KEYS = {"display_seconds", "sleep_start", "sleep_end",
+                        "idle_return_seconds", "news_speed", "web_max_stay_seconds"}
+
+
+def _public_document_categories(config: dict) -> dict:
+    """文書カテゴリを、フォルダの場所の代わりに「設定済みか」だけにして返す"""
+    dc = config.get("document_categories")
+    if not isinstance(dc, dict):
+        dc = {}
+    cats = dc.get("categories")
+    # 画面は並び順を番号として使うので、壊れた要素も抜かずに空として返す
+    cats = [c if isinstance(c, dict) else {} for c in (cats if isinstance(cats, list) else [])]
+    return {"button_count": dc.get("button_count", 3),
+            "categories": [{"label": c.get("label", ""), "available": bool(c.get("folder"))}
+                           for c in cats]}
+
+
 @app.route("/api/config", methods=["GET"])
 def api_get_config():
-    return jsonify(load_config())
+    config = load_config()
+    return jsonify(config if _is_admin_request() else _public_config(config))
 
 @app.route("/api/config", methods=["POST"])
 @require_admin
@@ -695,6 +817,8 @@ def api_get_results():
         month = int(request.args.get("month", datetime.now().month))
     except (ValueError, TypeError):
         return jsonify({"error": "year/month が不正です"}), 400
+    if not _is_valid_year_month(year, month):
+        return jsonify({"error": "year/month が範囲外です"}), 400
     fp = get_result_file_path(inspection_type, year, month)
     return jsonify(_read_json_safe(fp))
 
@@ -753,6 +877,11 @@ def api_post_results():
     if not data:
         return jsonify({"error": "データ不正"}), 400
 
+    errors = _validate_result_shape(data)
+    if errors:
+        logger.warning("点検結果の形が不正です: %s", errors)
+        return jsonify({"error": "入力エラー", "details": errors}), 400
+
     number_keys = _number_item_keys(
         data.get("category_major", ""), data.get("category_minor", ""))
     if isinstance(data.get("results"), list):
@@ -773,11 +902,23 @@ def api_post_results():
     display_month = data.get("display_month")
     if inspection_type != "使用前" and display_year and display_month:
         try:
-            fp = get_result_file_path(inspection_type, int(display_year), int(display_month))
+            save_year, save_month = int(display_year), int(display_month)
         except (ValueError, TypeError):
             return jsonify({"error": "display_year/display_month が不正です"}), 400
     else:
-        fp = get_result_file_path(inspection_type, dt.year, dt.month)
+        save_year, save_month = dt.year, dt.month
+    if not _is_valid_year_month(save_year, save_month):
+        return jsonify({"error": "点検の年月が範囲外です"}), 400
+    # 使用前点検はその日の分だけ（取扱説明書5-1の決まり）。端末の時計のずれと、
+    # 日付が変わる前後の保存のために、前後1日は通す。
+    if (inspection_type == "使用前" and not _is_admin_request()
+            and abs((dt.date() - date.today()).days) > 1):
+        return jsonify({"error": "使用前点検は、今日の分だけ保存できます。"
+                                 "端末の日付を確かめてください"}), 400
+    fp = get_result_file_path(inspection_type, save_year, save_month, create=True)
+
+    # 保存先フォルダの場所は、管理者以外には返さない
+    shown_path = str(fp) if _is_admin_request() else fp.name
 
     lock_path = str(fp) + ".lock"
     try:
@@ -807,28 +948,24 @@ def api_post_results():
                 "submitted_at": datetime.now().isoformat()
             }
 
-            updated = False
-            for rec in existing:
-                if (rec.get("inspection_date") == inspection_date and
-                        rec.get("category_major") == category_major and
-                        rec.get("category_minor") == category_minor):
-                    existing_items = {
-                        f"{r.get('equipment_name')}|{r.get('inspection_item')}": r
-                        for r in rec.get("results", [])
-                    }
-                    for new_r in data.get("results", []):
-                        existing_items[
-                            f"{new_r.get('equipment_name')}|{new_r.get('inspection_item')}"
-                        ] = new_r
-                    rec["results"] = list(existing_items.values())
-                    rec["inspector_name"] = data.get("inspector_name", rec.get("inspector_name"))
-                    rec["department"] = data.get("department", rec.get("department"))
-                    rec["general_remark"] = data.get("general_remark", rec.get("general_remark", ""))
-                    rec["submitted_at"] = datetime.now().isoformat()
-                    updated = True
-                    break
-            if not updated:
-                existing.append(new_rec)
+            # 保存した点検は書き換えられない（取扱説明書5-1・5-2の決まり）。画面で入力欄を
+            # 押せなくするだけでは、画面を通さない書き込みや、2台で同時に開いたときに防げない。
+            saved = next((rec for rec in existing
+                          if isinstance(rec, dict)
+                          and rec.get("category_major") == category_major
+                          and rec.get("category_minor") == category_minor
+                          and (inspection_type == "月例"
+                               or rec.get("inspection_date") == inspection_date)), None)
+            if saved is not None:
+                # 保存できたのに返事が届かず、画面が同じ内容を送り直してきた場合は成功とする
+                if all(saved.get(k) == v for k, v in new_rec.items() if k != "submitted_at"):
+                    return jsonify({"status": "ok", "file": shown_path})
+                logger.warning("保存済みの点検への書き換えを拒否: remote_addr=%s, %s %s %s/%s",
+                               request.remote_addr, inspection_type, inspection_date,
+                               category_major, category_minor)
+                return jsonify({"error": "この点検は、すでに保存されています。"
+                                         "画面を開き直して内容を確かめてください"}), 409
+            existing.append(new_rec)
 
             _backup_file(fp)
             tmp = str(fp) + ".tmp"
@@ -849,7 +986,7 @@ def api_post_results():
 
     logger.info("点検結果保存: %s %s %s/%s",
                 inspection_type, inspection_date, category_major, category_minor)
-    return jsonify({"status": "ok", "file": str(fp)})
+    return jsonify({"status": "ok", "file": shown_path})
 
 
 # ========== API: PDF生成（排他制御・エラーハンドリング付き） ==========
@@ -863,6 +1000,8 @@ def api_get_pdf():
         display_month = int(request.args.get("display_month", datetime.now().month))
     except (ValueError, TypeError):
         return jsonify({"error": "パラメータが不正です"}), 400
+    if not _is_valid_year_month(display_year, display_month):
+        return jsonify({"error": "年月が範囲外です"}), 400
 
     acquired = _pdf_lock.acquire(timeout=60)
     if not acquired:
@@ -1250,6 +1389,15 @@ def _remove_empty_form_dir(form_dir: Path):
 _pdf_styles_cache = None
 
 
+def _pdf_text(value) -> str:
+    """Paragraph に渡す文字を無害にする。
+
+    reportlab の Paragraph は簡易HTMLとして解釈する。そのまま渡すと、備考に
+    <b> と書かれただけで月次PDFが出せなくなり、<img> でPC内の画像も読めてしまう。
+    """
+    return html.escape("" if value is None else str(value), quote=False)
+
+
 def _parse_result_date(value):
     """点検日の文字列を date にする。読めなければ None を返す。"""
     try:
@@ -1344,7 +1492,7 @@ def _build_remark_page(display_year: int, display_month: int) -> io.BytesIO:
     rows = _collect_remarks(display_year, display_month)
 
     story = [
-        Paragraph(f"{building_name}　{display_year}年{display_month}月　特記事項",
+        Paragraph(f"{_pdf_text(building_name)}　{display_year}年{display_month}月　特記事項",
                   styles["title"]),
         Spacer(1, 12),
     ]
@@ -1461,7 +1609,7 @@ def _generate_pdf(display_year: int, display_month: int):
             "inspector": rec.get("inspector_name", ""),
             "general_remark": rec.get("general_remark", ""),
             "by_item": {r.get("inspection_item", ""): r.get("result", "")
-                        for r in rec.get("results", [])}
+                        for r in rec.get("results", []) if isinstance(r, dict)}
         }
 
     categories = {}
@@ -1484,8 +1632,8 @@ def _generate_pdf(display_year: int, display_month: int):
             if not daily_items:
                 continue
 
-            title = (f"{building_name}　{display_year}年{display_month}月"
-                     f"　{maj}　{min_}　使用前点検結果")
+            title = (f"{_pdf_text(building_name)}　{display_year}年{display_month}月"
+                     f"　{_pdf_text(maj)}　{_pdf_text(min_)}　使用前点検結果")
             story.append(Paragraph(title, title_style))
             story.append(Spacer(1, 6))
 
@@ -1519,13 +1667,13 @@ def _generate_pdf(display_year: int, display_month: int):
 
             for item in daily_items:
                 iname = item.get("inspection_item", "")
-                row_data = [Paragraph(iname, jp_style)]
+                row_data = [Paragraph(_pdf_text(iname), jp_style)]
                 for d in dates:
                     ds = d.strftime("%Y-%m-%d")
                     result = (result_by_date.get((ds, maj, min_), {})
                               .get("by_item", {}).get(iname, ""))
                     row_data.append(Paragraph(
-                        forms_layout.normalize_judgment(result), result_style))
+                        _pdf_text(forms_layout.normalize_judgment(result)), result_style))
                 table_data.append(row_data)
 
             # 使用せず行：その日の24時を過ぎた（＝今日より前の）のに記録が無ければ✓。
@@ -1542,7 +1690,7 @@ def _generate_pdf(display_year: int, display_month: int):
             for d in dates:
                 ds = d.strftime("%Y-%m-%d")
                 inspector = result_by_date.get((ds, maj, min_), {}).get("inspector", "")
-                vertical = "<br/>".join(list(inspector)) if inspector else ""
+                vertical = "<br/>".join(_pdf_text(ch) for ch in str(inspector)) if inspector else ""
                 insp_row.append(Paragraph(vertical, insp_vert_style))
             table_data.append(insp_row)
 
@@ -1551,7 +1699,7 @@ def _generate_pdf(display_year: int, display_month: int):
                 ds = d.strftime("%Y-%m-%d")
                 gr = result_by_date.get((ds, maj, min_), {}).get("general_remark", "")
                 if isinstance(gr, str) and gr.strip():
-                    remark_texts.append(f"{d.year}/{d.month}/{d.day}　{gr}")
+                    remark_texts.append(f"{d.year}/{d.month}/{d.day}　{_pdf_text(gr)}")
             remark_content = "<br/>".join(remark_texts) if remark_texts else "特記事項なし"
             remark_style_obj = styles["remark"]
             remark_row = [Paragraph("備考", jp_style),
@@ -1616,8 +1764,8 @@ def _generate_pdf(display_year: int, display_month: int):
     usable_width = landscape(A4)[0] - 56
 
     for maj, recs in monthly_by_major.items():
-        title = (f"{building_name}　{display_year}年{display_month}月"
-                 f"　{maj}　月例点検結果")
+        title = (f"{_pdf_text(building_name)}　{display_year}年{display_month}月"
+                 f"　{_pdf_text(maj)}　月例点検結果")
         story.append(Paragraph(title, title_style))
         story.append(Spacer(1, 6))
 
@@ -1635,17 +1783,17 @@ def _generate_pdf(display_year: int, display_month: int):
             cat_minor = rec.get("category_minor", "")
             insp_name = rec.get("inspector_name", "")
             insp_date = rec.get("inspection_date", "")
-            items = rec.get("results", [])
+            items = [r for r in rec.get("results", []) if isinstance(r, dict)]
             n = len(items)
             start_row = data_row_idx
             for item in items:
                 tbl_data.append([
-                    Paragraph(cat_minor, monthly_jp_style),
-                    Paragraph(item.get("inspection_item", ""), monthly_jp_style),
-                    Paragraph(forms_layout.normalize_judgment(item.get("result", "")),
+                    Paragraph(_pdf_text(cat_minor), monthly_jp_style),
+                    Paragraph(_pdf_text(item.get("inspection_item", "")), monthly_jp_style),
+                    Paragraph(_pdf_text(forms_layout.normalize_judgment(item.get("result", ""))),
                               monthly_jp_center_style),
-                    Paragraph(insp_date, monthly_jp_style),
-                    Paragraph(insp_name, monthly_jp_style),
+                    Paragraph(_pdf_text(insp_date), monthly_jp_style),
+                    Paragraph(_pdf_text(insp_name), monthly_jp_style),
                 ])
                 data_row_idx += 1
             end_row = data_row_idx - 1
@@ -1658,7 +1806,7 @@ def _generate_pdf(display_year: int, display_month: int):
         for rec in recs:
             gr = rec.get("general_remark", "")
             if isinstance(gr, str) and gr.strip():
-                remark_parts.append(f"{rec.get('category_minor', '')}　{gr}")
+                remark_parts.append(f"{_pdf_text(rec.get('category_minor', ''))}　{_pdf_text(gr)}")
         remark_display = "<br/>".join(remark_parts) if remark_parts else "特記事項なし"
 
         tbl_data.append([
@@ -1916,6 +2064,13 @@ def api_signage_html(filename):
 
 # ========== API: 備考CSV ==========
 
+def _csv_text(value) -> str:
+    """Excelに数式として読まれる書き出し（= + - @ など）の前に ' を付ける。数値はそのまま"""
+    text = "" if value is None else str(value)
+    if text.lstrip()[:1] in ("=", "+", "-", "@") and not _is_number_like(text):
+        return "'" + text
+    return text
+
 @app.route("/api/remarks_csv", methods=["GET"])
 def api_remarks_csv():
     try:
@@ -1923,6 +2078,8 @@ def api_remarks_csv():
         display_month = int(request.args.get("display_month", datetime.now().month))
     except (ValueError, TypeError):
         return jsonify({"error": "パラメータが不正です"}), 400
+    if not _is_valid_year_month(display_year, display_month):
+        return jsonify({"error": "年月が範囲外です"}), 400
 
     rows = []
     start_month = display_month - 1 if display_month > 1 else 12
@@ -1956,7 +2113,7 @@ def api_remarks_csv():
     writer = csv.DictWriter(buffer, fieldnames=fieldnames)
     writer.writeheader()
     if rows:
-        writer.writerows(rows)
+        writer.writerows({k: _csv_text(v) for k, v in row.items()} for row in rows)
     else:
         writer.writerow({"点検種別": "", "設備（大分類）": "", "設備（小分類）": "",
                          "点検日": "", "点検者": "", "特記事項": "特記事項なし"})
@@ -1974,8 +2131,7 @@ def api_remarks_csv():
 
 @app.route("/api/documents/categories")
 def api_documents_categories():
-    config = load_config()
-    return jsonify(config.get("document_categories", {"button_count": 3, "categories": []}))
+    return jsonify(_public_document_categories(load_config()))
 
 @app.route("/api/documents/files")
 def api_documents_files():

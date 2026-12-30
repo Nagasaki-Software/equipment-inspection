@@ -592,7 +592,7 @@ def test_post_results_keeps_original_on_write_failure(client, monkeypatch):
     def boom(src, dst):
         raise OSError("disk full")
     monkeypatch.setattr(flask_app.os, "replace", boom)
-    payload2 = dict(_RESULT_PAYLOAD, inspector_name="別の人",
+    payload2 = dict(_RESULT_PAYLOAD, inspector_name="別の人", inspection_date="2026-05-20",
                     results=[{"equipment_name": "電気",
                               "inspection_item": "通電確認", "result": "×"}])
     with pytest.raises(OSError):
@@ -975,11 +975,11 @@ def _write_master(tmp_path, rows):
     return master
 
 
-def _post_one(c, major, minor, item, value):
+def _post_one(c, major, minor, item, value, day="2026-03-02"):
     """点検結果を1件だけPOSTする"""
     payload = {
         "inspection_type": "使用前",
-        "inspection_date": "2026-03-02",
+        "inspection_date": day,
         "category_major": major,
         "category_minor": minor,
         "inspector_name": "テスト",
@@ -1003,7 +1003,8 @@ def test_number_item_does_not_leak_to_other_equipment(client, monkeypatch, tmp_p
     c, _ = client
     # 判定項目の機器に ○ と ー を送っても通ること
     assert _post_one(c, "設備C", "シャッター1", "点検項目C-1", "○").status_code == 200
-    assert _post_one(c, "設備C", "シャッター1", "点検項目C-1", "ー").status_code == 200
+    assert _post_one(c, "設備C", "シャッター1", "点検項目C-1", "ー",
+                     day="2026-03-03").status_code == 200
     # 数値項目の機器には数値が求められること
     assert _post_one(c, "クレーン", "クレーン1", "点検項目C-1", "0.52").status_code == 200
     assert _post_one(c, "クレーン", "クレーン1", "点検項目C-1", "こわれてる").status_code == 400
@@ -3405,8 +3406,8 @@ def test_build_form_pdf_mark_ng_still_applies_to_replace(tmp_path):
 def test_post_results_accepts_new_marks(client):
     """新しい記号（A・△・×）が保存できること"""
     c, _ = client
-    for mark in ("✓", "A", "△", "×", "ー"):
-        res = _post_one(c, "設備C", "シャッター1", "点検項目C-1", mark)
+    for day, mark in enumerate(("✓", "A", "△", "×", "ー"), start=2):
+        res = _post_one(c, "設備C", "シャッター1", "点検項目C-1", mark, day=f"2026-03-{day:02d}")
         assert res.status_code == 200, mark
 
 
@@ -4842,3 +4843,287 @@ def test_day_field_still_circles_and_colours():
     assert rec.text == "12"
     assert rec.fill == _expect_color(pdf_forms.COLOR_SATURDAY)
     assert rec.circled is True
+
+
+# ========== セキュリティ ==========
+
+STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+_CRANE = {"category_major": "天井クレーン", "category_minor": "天井クレーン1号機"}
+
+
+def _post_record(c, **over):
+    data = {"inspection_type": "使用前", "inspection_date": "2026-05-10",
+            "inspector_name": "点検 一郎", "general_remark": "", "results": [],
+            **_CRANE, **over}
+    return c.post("/api/results", json=data)
+
+
+@pytest.mark.parametrize("text", [
+    "a <b> c", "</font>", "<img src='x.png' width='9' height='9'/>", "A&B < 0.5"])
+@pytest.mark.parametrize("itype", ["使用前", "月例"])
+def test_markup_in_record_does_not_break_pdf(client, itype, text):
+    """備考・点検者・結果にタグのような文字があっても、PDFが出て、文字のまま印字されること"""
+    import io
+    from pypdf import PdfReader
+    c, _ = client
+    assert _post_record(c, inspection_type=itype, general_remark=text, inspector_name=text,
+                        results=[{"equipment_name": "天井クレーン",
+                                  "inspection_item": text, "result": text}]).status_code == 200
+    res = c.get("/api/pdf?display_year=2026&display_month=5")
+    assert res.status_code == 200
+    pages = PdfReader(io.BytesIO(res.data)).pages
+    printed = "".join(p.extract_text() for p in pages).replace("\n", "").replace(" ", "")
+    # 特記事項ページと表出力の両方に、書いたとおりの文字が出る
+    assert printed.count(text.replace(" ", "")) >= 2
+
+
+def test_record_cannot_pull_local_image_into_pdf(client):
+    """備考の <img> で、PCの中の画像を取り込めないこと"""
+    import io
+    from PIL import Image
+    from pypdf import PdfReader
+    c, tmp = client
+    secret = tmp / "secret.png"
+    Image.new("RGB", (20, 20), (255, 0, 0)).save(secret)
+    _post_record(c, general_remark=f'<img src="{secret.as_posix()}" width="9" height="9"/>')
+    res = c.get("/api/pdf?display_year=2026&display_month=5")
+    assert res.status_code == 200
+    assert sum(len(p.images) for p in PdfReader(io.BytesIO(res.data)).pages) == 0
+
+
+@pytest.mark.parametrize("over", [
+    {"results": ["x"]}, {"results": [None]}, {"results": "x"},
+    {"results": [{"inspection_item": ["x"], "result": "✓"}]},
+    {"results": [{"inspection_item": "x", "result": {"a": 1}}]},
+    {"general_remark": ["x"]}, {"inspector_name": {"a": 1}}, {"category_minor": 1},
+    {"inspection_type": ["使用前"]}, {"inspection_date": 20260510},
+])
+def test_malformed_record_is_rejected(client, over):
+    """形の壊れた記録を保存しないこと（保存するとその月のPDFが出なくなる）"""
+    c, tmp = client
+    assert _post_record(c, **over).status_code == 400
+    assert not (tmp / "results").exists()
+
+
+def test_record_that_is_not_an_object_is_rejected(client):
+    c, _ = client
+    assert c.post("/api/results", json=["x"]).status_code == 400
+
+
+def test_pdf_survives_malformed_record_already_saved(client):
+    """以前の版で保存された壊れた記録があっても、PDFが出ること"""
+    c, tmp = client
+    for label, itype in (("daily", "使用前"), ("monthly", "月例")):
+        folder = tmp / "results" / "2026-05"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"inspection_{label}_202605.json").write_text(json.dumps([{
+            "inspection_date": "2026-05-10", "inspection_type": itype,
+            "inspector_name": "x", "results": ["x"], **_CRANE}]), encoding="utf-8")
+    assert c.get("/api/pdf?display_year=2026&display_month=5").status_code == 200
+
+
+@pytest.mark.parametrize("origin", ["http://evil.example", "null", "http://localhost:9999"])
+def test_cross_site_write_is_rejected(client, origin):
+    c, _ = client
+    for method, path in (("post", "/api/config"), ("post", "/api/forms"),
+                         ("post", "/api/results"), ("delete", "/api/forms/form_01")):
+        res = getattr(c, method)(path, headers={"Origin": origin})
+        assert res.status_code == 403, (method, path)
+
+
+@pytest.mark.parametrize("host", ["localhost:5000", "127.0.0.1:5000", "[::1]:5000"])
+def test_same_site_write_is_accepted(client, host):
+    c, _ = client
+    res = c.post("/api/config", json={"cycle_start_day": 20},
+                 headers={"Host": host, "Origin": f"http://{host}"})
+    assert res.status_code == 200
+
+
+def test_lan_browser_can_still_save_record(client):
+    """LANの別の端末のブラウザから、これまでどおり点検結果を保存できること"""
+    from datetime import date
+    c, _ = client
+    res = c.post("/api/results", json={
+        "inspection_type": "使用前", "inspection_date": date.today().isoformat(),
+        "inspector_name": "点検 一郎", "results": [], **_CRANE},
+        headers={"Host": "192.168.1.20:5000", "Origin": "http://192.168.1.20:5000"},
+        environ_base={"REMOTE_ADDR": "192.168.1.50"})
+    assert res.status_code == 200
+
+
+def test_admin_from_this_pc_requires_local_address(client):
+    """よそのドメイン名をこのPCに向けられても、管理操作を通さないこと"""
+    c, _ = client
+    res = c.post("/api/config", json={"cycle_start_day": 20},
+                 headers={"Host": "evil.example", "Origin": "http://evil.example"})
+    assert res.status_code == 401
+
+
+def test_remarks_csv_does_not_start_formula(client):
+    c, _ = client
+    for day, text in ((1, "=1+1"), (2, " @SUM(A1)"), (3, "-5"), (4, "異常なし")):
+        _post_record(c, inspection_date=f"2026-05-{day:02d}", general_remark=text)
+    body = c.get("/api/remarks_csv?display_year=2026&display_month=5").data.decode("utf-8-sig")
+    remarks = [line.split(",")[-1] for line in body.splitlines()[1:]]
+    assert remarks == ["'=1+1", "' @SUM(A1)", "-5", "異常なし"]
+
+
+def test_reading_does_not_create_folders(client):
+    c, tmp = client
+    assert c.get("/api/results?type=使用前&year=2026&month=5").get_json() == []
+    c.get("/api/results/previous?before=2026-05-10")
+    c.get("/api/pdf?display_year=2026&display_month=5")
+    assert not (tmp / "results").exists()
+
+
+@pytest.mark.parametrize("path", [
+    "/api/results?year=123456&month=1", "/api/results?year=2026&month=13",
+    "/api/pdf?display_year=2026&display_month=0",
+    "/api/remarks_csv?display_year=1&display_month=1"])
+def test_year_month_out_of_range_is_rejected(client, path):
+    c, _ = client
+    assert c.get(path).status_code == 400
+
+
+def test_saved_remark_is_escaped_in_inspection_screen():
+    """備考をHTMLとして埋め込むと、開いた人のブラウザでプログラムが動いてしまう"""
+    js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+    assert "${escapeHtml(savedGeneralRemark)}" in js
+    assert "${savedGeneralRemark}" not in js
+    assert 'data-key="${key}"' not in js
+
+
+def test_webview_opens_only_http_and_https():
+    page = (STATIC_DIR / "webview.html").read_text(encoding="utf-8")
+    assert "iframe.src = url;" not in page
+    assert "parsed.protocol === 'http:'" in page
+    assert "parsed.protocol === 'https:'" in page
+
+
+# ========== LANの別の端末から使うとき ==========
+
+_LAN = {"headers": {"Host": "192.168.1.20:5000"}, "environ_base": {"REMOTE_ADDR": "192.168.1.50"}}
+
+
+def _lan(key=None):
+    headers = dict(_LAN["headers"], **({"X-Admin-Key": key} if key else {}))
+    return {"headers": headers, "environ_base": _LAN["environ_base"]}
+
+
+def _write_full_config(tmp):
+    (tmp / "config.json").write_text(json.dumps({
+        "save_directory": str(tmp / "results"), "forms_directory": r"\\secret\forms",
+        "cycle_start_day": 20, "server": {"host": "0.0.0.0", "port": 5000},
+        "building_info": {"building_name": "テスト", "managers": [{"name": "管理 太郎"}]},
+        "signage": {"folder_path": r"\\secret\signage", "idle_return_seconds": 30},
+        "web_pages": [{"label": "Web1", "url": "https://example.com/"}],
+        "document_categories": {"button_count": 2, "categories": [
+            {"label": "資料", "folder": r"\\secret\docs"}, {"label": "空", "folder": ""}]},
+        "future_setting": "secret",
+    }, ensure_ascii=False), encoding="utf-8")
+
+
+@pytest.fixture
+def admin_key(tmp_path, monkeypatch):
+    import app as flask_app
+    path = tmp_path / "admin_key.txt"
+    path.write_text("test-key", encoding="utf-8")
+    monkeypatch.setattr(flask_app, "ADMIN_KEY_PATH", path)
+    return "test-key"
+
+
+@pytest.mark.parametrize("key", [None, "wrong", "ちがう"])
+def test_config_hides_folders_from_other_pc(client, admin_key, key):
+    c, tmp = client
+    _write_full_config(tmp)
+    from urllib.parse import quote
+    res = c.get("/api/config", **_lan(quote(key) if key else None))
+    assert res.status_code == 200
+    text = res.get_data(as_text=True)
+    assert "secret" not in text and str(tmp) not in text
+    cfg = res.get_json()
+    assert cfg["restricted"] is True
+    assert "server" not in cfg and "save_directory" not in cfg
+    # 画面の表示に使うものは残る
+    assert cfg["cycle_start_day"] == 20
+    assert cfg["building_info"]["managers"][0]["name"] == "管理 太郎"
+    assert cfg["signage"] == {"idle_return_seconds": 30}
+    assert cfg["web_pages"][0]["url"] == "https://example.com/"
+    assert cfg["document_categories"]["categories"][0] == {"label": "資料", "available": True}
+    assert cfg["document_categories"]["categories"][1]["available"] is False
+
+
+def test_config_is_complete_for_admin(client, admin_key):
+    c, tmp = client
+    _write_full_config(tmp)
+    full = json.loads((tmp / "config.json").read_text(encoding="utf-8"))
+    assert c.get("/api/config").get_json() == full
+    assert c.get("/api/config", **_lan(admin_key)).get_json() == full
+
+
+def test_document_categories_hide_folder(client):
+    c, tmp = client
+    res = c.get("/api/documents/categories")
+    assert "folder" not in res.get_data(as_text=True)
+    assert [x["available"] for x in res.get_json()["categories"]] == [True, False]
+
+
+def test_public_config_survives_hand_edited_config(client, admin_key):
+    c, tmp = client
+    (tmp / "config.json").write_text(json.dumps({
+        "signage": None, "document_categories": {"categories": ["x", None]}}), encoding="utf-8")
+    assert c.get("/api/config", **_LAN).status_code == 200
+    assert c.get("/api/documents/categories").get_json()["categories"] == \
+        [{"label": "", "available": False}] * 2      # 番号がずれないよう、数は変えない
+
+
+def test_saved_path_is_not_returned_to_other_pc(client, admin_key):
+    c, tmp = client
+    res = c.post("/api/results", json={
+        "inspection_type": "月例", "inspection_date": "2026-05-10",
+        "inspector_name": "点検 一郎", "results": [], **_CRANE}, **_LAN)
+    assert res.get_json()["file"] == "inspection_monthly_202605.json"
+
+
+# ========== 保存した点検は書き換えられない ==========
+
+def _saved(c, itype="使用前"):
+    return c.get(f"/api/results?type={itype}&year=2026&month=5").get_json()
+
+
+@pytest.mark.parametrize("itype", ["使用前", "月例"])
+def test_saved_record_cannot_be_overwritten(client, itype):
+    c, _ = client
+    assert _post_record(c, inspection_type=itype, general_remark="異音あり").status_code == 200
+    res = _post_record(c, inspection_type=itype, general_remark="")
+    assert res.status_code == 409 and "すでに保存" in res.get_json()["error"]
+    assert [r["general_remark"] for r in _saved(c, itype)] == ["異音あり"]
+
+
+def test_monthly_is_once_a_month_even_on_another_day(client):
+    c, _ = client
+    assert _post_record(c, inspection_type="月例").status_code == 200
+    assert _post_record(c, inspection_type="月例", inspection_date="2026-05-11").status_code == 409
+    assert _post_record(c, inspection_type="月例",
+                        category_minor="天井クレーン2号機").status_code == 200
+
+
+def test_resending_same_record_succeeds(client):
+    """返事が届かず画面が送り直したとき、保存できているのに失敗と出さないこと"""
+    c, _ = client
+    for _ in range(2):
+        assert _post_record(c, general_remark="同じ内容").status_code == 200
+    assert len(_saved(c)) == 1
+
+
+def test_other_pc_can_save_daily_only_for_today(client, admin_key):
+    from datetime import date, timedelta
+    c, _ = client
+
+    def post(days, **kw):
+        return c.post("/api/results", json={
+            "inspection_type": "使用前",
+            "inspection_date": (date.today() + timedelta(days=days)).isoformat(),
+            "inspector_name": "点検 一郎", "results": [], **_CRANE}, **kw).status_code
+    assert [post(d, **_LAN) for d in (-30, -2, -1, 0, 1, 2)] == [400, 400, 200, 200, 200, 400]
+    assert post(-30, **_lan(admin_key)) == 200

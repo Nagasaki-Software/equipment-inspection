@@ -302,7 +302,17 @@ async function fetchJson(url) {
     return res.json();
 }
 
-async function fetchConfig() { return fetchJson("/api/config"); }
+// 別の端末では、管理者キーを付けないとフォルダの場所が返らない（restricted: true になる）
+async function fetchConfig() {
+    const res = await fetchWithRetry("/api/config", { headers: adminHeaders() });
+    if (!res.ok) throw new Error("設定を読み込めませんでした");
+    return res.json();
+}
+
+function adminHeaders() {
+    const adminKey = document.getElementById("cfg-admin-key")?.value.trim();
+    return adminKey ? { "X-Admin-Key": encodeURIComponent(adminKey) } : {};
+}
 async function fetchEquipment() { return fetchJson("/api/equipment"); }
 async function fetchInspectors() { return fetchJson("/api/inspectors"); }
 
@@ -315,9 +325,7 @@ async function fetchResults(type, year, month) {
 }
 
 async function postConfig(data) {
-    const headers = { "Content-Type": "application/json" };
-    const adminKey = document.getElementById("cfg-admin-key")?.value.trim();
-    if (adminKey) headers["X-Admin-Key"] = adminKey;
+    const headers = { "Content-Type": "application/json", ...adminHeaders() };
     const res = await fetch("/api/config", {
         method: "POST", headers,
         body: JSON.stringify(data)
@@ -484,29 +492,29 @@ function renderInspectionTable() {
             ? `
         <div class="result-number">
           <input type="text" class="num-input" inputmode="decimal"
-                 data-key="${key}" value="${escapeHtml(saved.result || "")}"
+                 data-key="${escapeHtml(key)}" value="${escapeHtml(saved.result || "")}"
                  ${disabledAttr} />
           <span class="num-unit">${escapeHtml(itemUnit(row))}</span>
           <button class="btn-dash btn-num-na${saved.result === "ー" ? " selected" : ""}"
-                  data-key="${key}" ${disabledAttr} title="その日は点検対象外">ー</button>
+                  data-key="${escapeHtml(key)}" ${disabledAttr} title="その日は点検対象外">ー</button>
         </div>
         <div class="num-prev">${previousLabel(row)}</div>`
             : `
         <div class="result-btns">
           <button class="btn-ok${cur === MARK_OK ? " selected" : ""}"
-                  data-key="${key}" data-val="${MARK_OK}" ${disabledAttr}
+                  data-key="${escapeHtml(key)}" data-val="${MARK_OK}" ${disabledAttr}
                   title="良">${MARK_OK}</button>
           <button class="btn-adjust${cur === MARK_ADJUST ? " selected" : ""}"
-                  data-key="${key}" data-val="${MARK_ADJUST}" ${disabledAttr}
+                  data-key="${escapeHtml(key)}" data-val="${MARK_ADJUST}" ${disabledAttr}
                   title="要調整">${MARK_ADJUST}</button>
           <button class="btn-repair${cur === MARK_REPAIR ? " selected" : ""}"
-                  data-key="${key}" data-val="${MARK_REPAIR}" ${disabledAttr}
+                  data-key="${escapeHtml(key)}" data-val="${MARK_REPAIR}" ${disabledAttr}
                   title="修理">${MARK_REPAIR}</button>
           <button class="btn-replace${cur === MARK_REPLACE ? " selected" : ""}"
-                  data-key="${key}" data-val="${MARK_REPLACE}" ${disabledAttr}
+                  data-key="${escapeHtml(key)}" data-val="${MARK_REPLACE}" ${disabledAttr}
                   title="要取替">${MARK_REPLACE}</button>
           <button class="btn-dash${cur === MARK_NA ? " selected" : ""}"
-                  data-key="${key}" data-val="${MARK_NA}" ${disabledAttr}
+                  data-key="${escapeHtml(key)}" data-val="${MARK_NA}" ${disabledAttr}
                   title="点検対象外">${MARK_NA}</button>
         </div>`;
 
@@ -589,7 +597,7 @@ function renderTableFoot(table, isReadonly) {
 
     // 部署一覧の抽出
     const depts = [...new Set(state.inspectorList.map(p => p.department).filter(Boolean))];
-    const deptOptions = depts.map(d => `<option value="${d}">${d}</option>`).join("");
+    const deptOptions = depts.map(d => `<option value="${escapeHtml(d)}">${escapeHtml(d)}</option>`).join("");
 
     // コントロールバー等で保持された点検者情報から初期部署を特定する
     let selectedDept = "";
@@ -607,7 +615,7 @@ function renderTableFoot(table, isReadonly) {
     tfoot.innerHTML = `
         <tr class="table-foot-row" style="background:#f9fbfe;">
           <td colspan="2" style="padding:10px;">
-             <textarea id="table-general-remark" rows="2" style="width:100%; border:1px solid #ccc; border-radius:4px; padding:8px; font-size:14px;" placeholder="備考（特記事項があれば入力してください）" ${disabledAttr}>${savedGeneralRemark}</textarea>
+             <textarea id="table-general-remark" rows="2" style="width:100%; border:1px solid #ccc; border-radius:4px; padding:8px; font-size:14px;" placeholder="備考（特記事項があれば入力してください）" ${disabledAttr}>${escapeHtml(savedGeneralRemark)}</textarea>
           </td>
         </tr>
         <tr class="table-foot-row">
@@ -1313,10 +1321,41 @@ function currentFormOrder() {
     return rows.length ? rows.map(r => r.dataset.id) : null;
 }
 
+/** フォルダの場所の欄を埋める。場所をまだ受け取れていない端末では入力できなくする */
+function fillFolderInputs() {
+    [["cfg-save-dir", "save_directory"], ["cfg-forms-dir", "forms_directory"]].forEach(([id, key]) => {
+        const el = document.getElementById(id);
+        if (el.dataset.hint === undefined) el.dataset.hint = el.placeholder;
+        el.disabled = !!state.config.restricted;
+        el.value = state.config[key] || "";
+        el.placeholder = el.disabled ? "管理者キーを入れると表示されます" : el.dataset.hint;
+    });
+}
+
+function showSettingsMessage(text) {
+    const el = document.getElementById("cfg-save-status");
+    if (!el) return;
+    el.textContent = text;
+    el.style.color = "#c62828";
+    el.style.display = text ? "block" : "none";
+}
+
+/** 管理者キーを入れたら、フォルダの場所を読み直す。ほかの欄の書きかけは消さない */
+async function handleAdminKeyChange() {
+    try {
+        state.config = await fetchConfig();
+        fillFolderInputs();
+        const wrong = state.config.restricted && "X-Admin-Key" in adminHeaders();
+        showSettingsMessage(wrong ? "管理者キーが正しくありません" : "");
+    } catch (e) {
+        showSettingsMessage(e.message);
+    }
+}
+
 function openSettings() {
     const bi = state.config.building_info || {};
-    document.getElementById("cfg-save-dir").value = state.config.save_directory || "";
-    document.getElementById("cfg-forms-dir").value = state.config.forms_directory || "";
+    showSettingsMessage("");
+    fillFolderInputs();
     // 既存の設定ファイルにキーが無い場合があるので、その時は既定の24を表示する
     document.getElementById("cfg-cycle-start-day").value =
         state.config.cycle_start_day || 24;
@@ -1354,8 +1393,6 @@ async function handleSettingsSave() {
     // 送るのは機器点検に関する設定だけ。サイネージ・文書掲示の設定は
     // サイネージ画面が持っており、送らなければサーバー側でそのまま残る。
     const payload = {
-        save_directory: document.getElementById("cfg-save-dir").value.trim(),
-        forms_directory: document.getElementById("cfg-forms-dir").value.trim(),
         cycle_start_day:
             Number(document.getElementById("cfg-cycle-start-day").value) || 24,
         building_info: {
@@ -1363,6 +1400,12 @@ async function handleSettingsSave() {
             managers
         },
     };
+    // フォルダの場所を受け取れていないときは送らない。空欄を送ると、
+    // 保存先がアプリ内のフォルダに変わり、過去の記録が見えなくなる。
+    if (!state.config.restricted) {
+        payload.save_directory = document.getElementById("cfg-save-dir").value.trim();
+        payload.forms_directory = document.getElementById("cfg-forms-dir").value.trim();
+    }
     // 一覧をまだ描けていないときは送らない。空配列を送ると、
     // サーバーが前の並び順を消してしまう。
     const formOrder = currentFormOrder();
@@ -1448,6 +1491,7 @@ document.addEventListener("DOMContentLoaded", () => {
     document.getElementById("btn-settings").addEventListener("click", openSettings);
     document.getElementById("btn-settings-cancel").addEventListener("click", closeSettings);
     document.getElementById("btn-settings-save").addEventListener("click", handleSettingsSave);
+    document.getElementById("cfg-admin-key")?.addEventListener("change", handleAdminKeyChange);
     // 入力欄から始まったドラッグ（文字選択）で誤って閉じないよう、
     // マウスを「押した場所」も背景だったときだけ閉じる
     const settingsOverlay = document.getElementById("settings-overlay");

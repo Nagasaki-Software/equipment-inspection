@@ -104,11 +104,20 @@
                 document.getElementById('page-label').textContent = label;
             }
 
-            // iframeにURLをセット
-            if (url) {
-                iframe.src = url;
+            // http と https だけを開く。javascript: などを通すと、細工したリンクを踏んだ人の
+            // ブラウザで、この画面の権限のままプログラムが動いてしまう。
+            let target = null;
+            try {
+                const parsed = new URL(url || '', window.location.href);
+                if (url && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
+                    target = parsed.href;
+                }
+            } catch (_) { /* URLとして読めないものは開かない */ }
+
+            if (target) {
+                iframe.src = target;
             } else {
-                alert('URLが指定されていません');
+                alert(url ? 'このURLは開けません（http または https のみ）' : 'URLが指定されていません');
                 window.location.href = '/';
             }
         })();
