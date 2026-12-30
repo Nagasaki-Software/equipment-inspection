@@ -17,7 +17,7 @@ description: equipment-inspection の動作確認。app.py・static/ の画面�
 .venv\Scripts\python.exe .claude\skills\verify\smoke.py
 ```
 
-worktree で作業しているときは、本体フォルダの `.venv` の python で動かしてよい。全部合格なら終了コード0。確かめること：
+worktree で作業しているときは、本体フォルダの `.venv` の python で動かしてよい。アプリも、この確認を動かした python で起動する（部品の版を変えて確かめるときは、その版を入れた `.venv` の python で動かす）。全部合格なら終了コード0。確かめること：
 
 - 起動し、`/api/health` の版が `app.py` の `APP_VERSION` と一致する／主な画面が開く
 - 点検を保存できる。同じ内容の送り直しは成功、**内容を変えた上書きは409で断り、記録が元のまま**

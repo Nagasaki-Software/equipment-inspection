@@ -33,14 +33,6 @@ def check(name, ok, detail=""):
         FAILS.append(name)
 
 
-def find_python():
-    for base in [ROOT, *ROOT.parents]:
-        p = base / ".venv" / "Scripts" / "python.exe"
-        if p.exists():
-            return p
-    return Path(sys.executable)
-
-
 def production_dir():
     # worktree の中で動かしたときは、本体のフォルダが本番
     parts = ROOT.parts
@@ -107,7 +99,8 @@ def main():
     (work / "docs").mkdir()
     (work / "signage").mkdir()
 
-    proc = subprocess.Popen([str(find_python()), "app.py"], cwd=app_dir,
+    # この確認を動かした Python でアプリも動かす（部品の版を確かめたいときに食い違わないように）
+    proc = subprocess.Popen([sys.executable, "app.py"], cwd=app_dir,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             stdin=subprocess.DEVNULL)
     try:

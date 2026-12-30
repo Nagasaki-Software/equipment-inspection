@@ -2,6 +2,6 @@ flask
 filelock>=4.2.1
 jpholiday
 reportlab
-pypdf>=6.21.2,<7
+pypdf>=7.2.0,<8
 pytest
 waitress
